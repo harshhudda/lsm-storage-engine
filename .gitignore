@@ -1,0 +1,14 @@
+# Compiled binaries
+*.exe
+*.out
+tests
+main
+
+# Database artifacts
+*.db
+*.log
+*.tmp
+
+# Editor & OS files
+.vscode/
+.DS_Store
