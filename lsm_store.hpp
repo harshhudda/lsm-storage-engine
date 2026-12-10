@@ -14,7 +14,7 @@
 
 class LSMStore {
     struct BloomFilter {
-        static constexpr std::size_t SIZE = 128;
+        static constexpr std::size_t SIZE = 8192; // 1 KB per SSTable (~16 bits/key at 500 keys -> <0.5% FPR)
         std::bitset<SIZE> bits;
 
         std::size_t hash1(const std::string& key) const {

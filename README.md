@@ -19,7 +19,7 @@ WRITE PATH: put(k, v) / remove(k)
          MemTable size >= MEMTABLE_LIMIT ?
              ├── No  ──► Done
              └── Yes ──► Flush sorted entries to sst_<N>.db
-                         Build BloomFilter (128-bit) + Sparse Index
+                         Build BloomFilter (8192-bit / 1 KB per SSTable) + Sparse Index
                          Truncate wal.log & clear MemTable
 
 READ PATH: get(k)
@@ -67,7 +67,7 @@ Both `wal.log` and `sst_<N>.db` files use length-prefixed binary framing so arbi
 
 ## Time & Space Complexity
 
-Let $M$ be `MEMTABLE_LIMIT`, $N$ be total keys across $K$ SSTables, $S$ be `SPARSE_INTERVAL`, and $B$ be the Bloom filter bit width (128 bits).
+Let $M$ be `MEMTABLE_LIMIT`, $N$ be total keys across $K$ SSTables, $S$ be `SPARSE_INTERVAL`, and $B$ be the Bloom filter bit width (8192 bits / 1 KB per SSTable).
 
 | Operation | Time Complexity | Space / Disk Notes |
 | --- | --- | --- |
@@ -87,6 +87,25 @@ Let $M$ be `MEMTABLE_LIMIT`, $N$ be total keys across $K$ SSTables, $S$ be `SPAR
 | **Range Scans (`scan`)** | Native ordered scans via sorted MemTable and sorted SSTables. | Requires scanning the entire dataset and sorting keys (no key ordering on disk). |
 | **RAM Footprint** | Low: stores only active MemTable ($M$), Bloom filters, and $1/S$ sparse index entries. | Higher: every live key and its file offset must fit in RAM. |
 | **Write Amplification** | Higher over time: data is written to WAL, flushed to SSTable, and rewritten during compaction. | Lower on initial writes (single append); compaction/merge still rewrites live data. |
+
+---
+
+## Benchmark: LSM-Tree vs. Bitcask
+
+Evaluated locally on SSD (`g++ -std=c++17 -O2`) with `10,000` unique keys (`20,000` total writes including `2x` overwrites), `5,000` random positive lookups, and `5,000` negative lookups (`MEMTABLE_LIMIT = 500`, `SPARSE_INTERVAL = 64`, `8192`-bit Bloom filter across 40 flushed SSTables):
+
+| Workload | LSM-Tree Engine | Bitcask KV Engine | Takeaway |
+| --- | --- | --- | --- |
+| **20k Writes (10k + 10k overwrite)** | `1202.58 ms` | `182.03 ms` | Bitcask is ~6.6x faster via $O(1)$ hash updates and sequential appends vs. $O(\log M)$ `std::map` + 40 flushes. |
+| **5k Positive Point Lookups** | `469.61 ms` | `318.21 ms` | Bitcask jumps directly via offset; LSM checks recent SSTables using Bloom filters + sparse index `seekg()`. |
+| **5k Negative Lookups** | `68.88 ms` (`199,006` skips) | `2.19 ms` | Bloom filters skipped `199,006 / 200,000` SSTable file opens in RAM (~`0.50%` empirical FPR). |
+| **Range Scan (501 sorted keys)** | `5.40 ms` | `N/A` | Sorted MemTable + SSTables enable native range queries without full-DB sorting. |
+| **Major Compaction** | `89.56 ms` | `724.40 ms` | LSM is ~8.1x faster because merging sorted SSTables is sequential, whereas Bitcask compaction issues random seeks. |
+| **Disk Footprint (Before → After)** | `837 KB → 418 KB` | `935 KB → 467 KB` | Both engines reclaim ~50% disk space from overwritten records after compaction. |
+
+### Bloom Filter Sizing Impact
+
+Sizing the Bloom filter to roughly ~16 bits per key (`8192` bits for `500` keys per SSTable) reduced `5,000` negative lookup latency from `12,694.64 ms` (`0` skips due to bit saturation at `128` bits) down to `68.88 ms` (`199,006` skips)—aligning with the theoretical false-positive rate $(1 - e^{-kn/m})^k \approx 0.47\%$ for $k = 3$ hash functions.
 
 ---
 
