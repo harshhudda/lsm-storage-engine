@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -41,9 +42,10 @@ class LSMStore {
     };
 
     struct SSTableMeta {
-        std::string filename;
+        std::filesystem::path filepath;
         std::vector<std::pair<std::string, std::streamoff>> sparse_index;
         BloomFilter bloom;
+        mutable std::unique_ptr<std::ifstream> file;
     };
 
     const std::size_t SPARSE_INTERVAL;
@@ -52,8 +54,21 @@ class LSMStore {
     std::map<std::string, std::string> memtable;
     const std::string TOMBSTONE = "__TOMBSTONE__";
     const std::size_t MEMTABLE_LIMIT;
+    std::filesystem::path data_dir_;
     std::ofstream wal_file;
     mutable std::size_t bloom_skips_ = 0;
+
+    std::filesystem::path wal_path() const {
+        return data_dir_ / "wal.log";
+    }
+
+    std::filesystem::path compact_tmp_path() const {
+        return data_dir_ / "sst_compact.tmp";
+    }
+
+    std::filesystem::path sstable_path(std::size_t id) const {
+        return data_dir_ / ("sst_" + std::to_string(id) + ".db");
+    }
 
     static bool read_record(std::ifstream& file, std::string& key, std::string& val) {
         std::string line;
@@ -75,16 +90,16 @@ class LSMStore {
         return true;
     }
 
-    SSTableMeta build_sstable_meta(const std::string& fname) const {
+    SSTableMeta build_sstable_meta(const std::filesystem::path& fpath) const {
         std::vector<std::pair<std::string, std::streamoff>> index;
         BloomFilter bloom;
-        std::ifstream file(fname, std::ios::binary);
+        auto stream = std::make_unique<std::ifstream>(fpath, std::ios::binary);
         std::string line;
         std::size_t count = 0;
 
         while (true) {
-            std::streamoff offset = file.tellg();
-            if (!std::getline(file, line)) break;
+            std::streamoff offset = stream->tellg();
+            if (!std::getline(*stream, line)) break;
 
             std::stringstream ss(line);
             std::size_t klen = 0;
@@ -92,11 +107,11 @@ class LSMStore {
             if (!(ss >> klen >> vlen)) break;
 
             std::string key(klen, '\0');
-            file.read(key.data(), static_cast<std::streamsize>(klen));
-            if (file.gcount() != static_cast<std::streamsize>(klen)) break;
+            stream->read(key.data(), static_cast<std::streamsize>(klen));
+            if (stream->gcount() != static_cast<std::streamsize>(klen)) break;
 
-            file.ignore(static_cast<std::streamsize>(vlen));
-            if (file.gcount() != static_cast<std::streamsize>(vlen)) break;
+            stream->ignore(static_cast<std::streamsize>(vlen));
+            if (stream->gcount() != static_cast<std::streamsize>(vlen)) break;
 
             bloom.add(key);
             if (count % SPARSE_INTERVAL == 0) {
@@ -105,13 +120,15 @@ class LSMStore {
             ++count;
         }
 
-        return {fname, std::move(index), bloom};
+        stream->clear();
+        stream->seekg(0);
+        return {fpath, std::move(index), bloom, std::move(stream)};
     }
 
     void flush() {
-        std::string fname = "sst_" + std::to_string(sstables.size()) + ".db";
+        std::filesystem::path fpath = sstable_path(sstables.size());
 
-        std::ofstream out(fname, std::ios::binary);
+        std::ofstream out(fpath, std::ios::binary);
 
         for (const auto& [key, val] : memtable) {
             out << key.size() << " " << val.size() << "\n";
@@ -122,22 +139,22 @@ class LSMStore {
         out.flush();
         out.close();
 
-        sstables.push_back(build_sstable_meta(fname));
+        sstables.push_back(build_sstable_meta(fpath));
         wal_file.close();
-        wal_file.open("wal.log", std::ios::trunc | std::ios::binary);
+        wal_file.open(wal_path(), std::ios::trunc | std::ios::binary);
         memtable.clear();
     }
 
     void recover() {
-        std::filesystem::remove("sst_compact.tmp");
+        std::filesystem::remove(compact_tmp_path());
 
-        for (int id = 0; ; ++id) {
-            std::string fname = "sst_" + std::to_string(id) + ".db";
-            if (!std::filesystem::exists(fname)) break;
-            sstables.push_back(build_sstable_meta(fname));
+        for (std::size_t id = 0; ; ++id) {
+            std::filesystem::path fpath = sstable_path(id);
+            if (!std::filesystem::exists(fpath)) break;
+            sstables.push_back(build_sstable_meta(fpath));
         }
 
-        std::ifstream file("wal.log", std::ios::binary);
+        std::ifstream file(wal_path(), std::ios::binary);
         if (!file) return;
 
         std::string curkey;
@@ -155,16 +172,26 @@ class LSMStore {
     }
 
 public:
-    LSMStore(std::size_t memtable_limit = 4, std::size_t sparse_interval = 2)
+    LSMStore(std::size_t memtable_limit = 4,
+             std::size_t sparse_interval = 2,
+             std::filesystem::path data_dir = ".")
         : SPARSE_INTERVAL(sparse_interval == 0 ? 1 : sparse_interval),
-          MEMTABLE_LIMIT(memtable_limit == 0 ? 1 : memtable_limit) {
+          MEMTABLE_LIMIT(memtable_limit == 0 ? 1 : memtable_limit),
+          data_dir_(std::move(data_dir)) {
+        std::filesystem::create_directories(data_dir_);
         recover();
-        wal_file.open("wal.log", std::ios::app | std::ios::binary);
+        wal_file.open(wal_path(), std::ios::app | std::ios::binary);
     }
 
     ~LSMStore() {
         if (wal_file.is_open()) {
             wal_file.close();
+        }
+        for (auto& meta : sstables) {
+            if (meta.file) {
+                meta.file->close();
+                meta.file.reset();
+            }
         }
     }
 
@@ -203,7 +230,8 @@ public:
                 continue;
             }
 
-            std::ifstream file(sstables[i].filename, std::ios::binary);
+            if (!sstables[i].file || !sstables[i].file->is_open()) continue;
+            std::ifstream& file = *sstables[i].file;
             const auto& idx = sstables[i].sparse_index;
             std::streamoff start_offset = 0;
 
@@ -219,6 +247,7 @@ public:
                 start_offset = it_idx->second;
             }
 
+            file.clear();
             file.seekg(start_offset);
 
             std::string curkey;
@@ -241,7 +270,11 @@ public:
         std::map<std::string, std::string> merged;
 
         for (std::size_t i = 0; i < sstables.size(); ++i) {
-            std::ifstream file(sstables[i].filename, std::ios::binary);
+            if (!sstables[i].file || !sstables[i].file->is_open()) continue;
+            std::ifstream& file = *sstables[i].file;
+            file.clear();
+            file.seekg(0);
+
             std::string curkey;
             std::string curval;
 
@@ -269,12 +302,19 @@ public:
     }
 
     void compact() {
+        if (!memtable.empty()) {
+            flush();
+        }
         if (sstables.size() <= 1) return;
 
         std::map<std::string, std::string> merged;
 
         for (std::size_t i = 0; i < sstables.size(); ++i) {
-            std::ifstream file(sstables[i].filename, std::ios::binary);
+            if (!sstables[i].file || !sstables[i].file->is_open()) continue;
+            std::ifstream& file = *sstables[i].file;
+            file.clear();
+            file.seekg(0);
+
             std::string curkey;
             std::string curval;
 
@@ -283,7 +323,8 @@ public:
             }
         }
 
-        std::ofstream out("sst_compact.tmp", std::ios::binary);
+        const std::filesystem::path tmp_path = compact_tmp_path();
+        std::ofstream out(tmp_path, std::ios::binary);
 
         for (const auto& [key, val] : merged) {
             if (val == TOMBSTONE) continue;
@@ -298,16 +339,21 @@ public:
 
         if (!out) return;
 
-        for (const auto& [fname, index, bloom] : sstables) {
-            std::filesystem::remove(fname);
+        for (auto& meta : sstables) {
+            if (meta.file) {
+                meta.file->close();
+                meta.file.reset();
+            }
+            std::filesystem::remove(meta.filepath);
         }
         sstables.clear();
 
-        if (std::filesystem::file_size("sst_compact.tmp") > 0) {
-            std::filesystem::rename("sst_compact.tmp", "sst_0.db");
-            sstables.push_back(build_sstable_meta("sst_0.db"));
+        if (std::filesystem::file_size(tmp_path) > 0) {
+            const std::filesystem::path target_path = sstable_path(0);
+            std::filesystem::rename(tmp_path, target_path);
+            sstables.push_back(build_sstable_meta(target_path));
         } else {
-            std::filesystem::remove("sst_compact.tmp");
+            std::filesystem::remove(tmp_path);
         }
     }
 };
